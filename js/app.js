@@ -190,13 +190,35 @@ function eurChange() {
   return 100 * (e.at(-1).c / e.at(-25).c - 1);
 }
 
+// ---- alerts: toast always; with alerts on also beep, vibrate, system notification and a tab-title flag ----
+// Phones only let a page play sound after the user has tapped it once, so unlock audio on the first tap.
+let actx = null;
+function unlockAudio() {
+  try { actx = actx || new (window.AudioContext || window.webkitAudioContext)(); if (actx.state === 'suspended') actx.resume(); } catch { /* no audio */ }
+}
+document.addEventListener('pointerdown', unlockAudio, { passive: true });
+function beep() {
+  try {
+    unlockAudio();
+    [0, 0.32].forEach(dt => { const o = actx.createOscillator(), g = actx.createGain(), t = actx.currentTime + dt;
+      o.connect(g); g.connect(actx.destination); o.frequency.value = 988; g.gain.setValueAtTime(.12, t); g.gain.exponentialRampToValueAtTime(.001, t + .25); o.start(t); o.stop(t + .26); });
+  } catch { /* no audio */ }
+}
+async function systemNotify(msg) {
+  if (!('Notification' in window) || Notification.permission !== 'granted') return;
+  // Android Chrome forbids `new Notification()` (it throws); it must go through the service worker
+  try { const reg = await navigator.serviceWorker?.getRegistration(); if (reg) return await reg.showNotification('KRONOS·AU', { body: msg, icon: 'icons/icon.svg', tag: 'kronos', renotify: true, vibrate: [200, 100, 200] }); } catch { /* fall through */ }
+  try { new Notification('KRONOS·AU', { body: msg, icon: 'icons/icon.svg' }); } catch { /* unsupported */ }
+}
+const baseTitle = document.title;
+document.addEventListener('visibilitychange', () => { if (!document.hidden) document.title = baseTitle; });
 function notify(msg) {
   toast(msg);
   if (!cfg.notify) return;
-  try { navigator.vibrate?.([120, 60, 120]); } catch {}
-  try { const a = new (window.AudioContext || window.webkitAudioContext)(), o = a.createOscillator(), g = a.createGain();
-    o.connect(g); g.connect(a.destination); o.frequency.value = 988; g.gain.value = .08; o.start(); o.stop(a.currentTime + .25); } catch {}
-  if ('Notification' in window && Notification.permission === 'granted') new Notification('KRONOS·AU', { body: msg, icon: 'icons/icon.svg' });
+  try { navigator.vibrate?.([200, 100, 200]); } catch {}
+  beep();
+  systemNotify(msg);
+  if (document.hidden) document.title = '🔔 ' + msg.slice(0, 40);
 }
 
 // ---------- header: chrono dial + price hero ----------
@@ -566,7 +588,7 @@ function renderSettings() {
   $('#paxgBox').style.display = cfg.source === 'mt5' ? 'none' : ''; $('#mt5Box').style.display = cfg.source === 'mt5' ? '' : 'none';
   $('#bridgeUrl').value = cfg.bridgeUrl; $('#tvSymbol').value = cfg.tvSymbol;
   $('#minScore').value = cfg.minScore; $('#minScoreV').textContent = cfg.minScore;
-  $('#avoidRoll').checked = cfg.avoidRollover; $('#notify').checked = cfg.notify;
+  $('#avoidRoll').checked = cfg.avoidRollover; $('#notify').checked = cfg.notify; alertInfo();
   $('#apiKey').value = cfg.apiKey; $('#model').value = cfg.model; $('#gemKey').value = cfg.gemKey;
   document.querySelectorAll('#aiSeg button').forEach(b => b.classList.toggle('on', b.dataset.p === cfg.aiProvider));
   $('#geminiBox').style.display = cfg.aiProvider === 'gemini' ? '' : 'none'; $('#claudeBox').style.display = cfg.aiProvider === 'gemini' ? 'none' : '';
@@ -613,7 +635,25 @@ $('#tvSymbol').onchange = e => { cfg.tvSymbol = e.target.value.trim().toUpperCas
 $('#minScore').oninput = e => { cfg.minScore = +e.target.value; $('#minScoreV').textContent = cfg.minScore; saveCfg(); };
 $('#minScore').onchange = () => P && scan();
 $('#avoidRoll').onchange = e => { cfg.avoidRollover = e.target.checked; saveCfg(); };
-$('#notify').onchange = async e => { cfg.notify = e.target.checked; saveCfg(); if (cfg.notify && 'Notification' in window && Notification.permission === 'default') await Notification.requestPermission(); };
+$('#notify').onchange = async e => {
+  cfg.notify = e.target.checked; saveCfg(); unlockAudio();
+  if (cfg.notify && 'Notification' in window && Notification.permission === 'default') await Notification.requestPermission();
+  alertInfo();
+};
+function alertInfo() {
+  const p = 'Notification' in window ? Notification.permission : 'unsupported';
+  $('#alertInfo').textContent = !cfg.notify ? 'Alerts are off: you only see the on-screen message.'
+    : p === 'granted' ? 'Alerts on: sound, vibration and phone notification while this app is open on screen.'
+    : p === 'denied' ? 'Notifications are blocked for this site: allow them in your browser\'s site settings. Sound and vibration still work while the app is open.'
+    : p === 'unsupported' ? 'This browser has no notifications here (on iPhone: Add to Home Screen first). Sound and vibration still work while the app is open.'
+    : 'Tap the switch again and allow notifications when asked.';
+}
+$('#testAlert').onclick = () => {
+  const was = cfg.notify; cfg.notify = true; unlockAudio();
+  notify('TEST · XAUUSD BUY @ 3,650.00 · SL 3,640.00 · TP1 3,660.00');
+  cfg.notify = was;
+  if (!was) toast('Test sent. Turn on "Alert me" above to get real alerts.');
+};
 $('#apiKey').onchange = e => { cfg.apiKey = e.target.value.trim(); saveCfg(); toast('API key saved on this device'); };
 $('#model').onchange = e => { cfg.model = e.target.value; saveCfg(); };
 document.querySelectorAll('#aiSeg button').forEach(b => b.onclick = () => { cfg.aiProvider = b.dataset.p; saveCfg(); renderSettings(); });

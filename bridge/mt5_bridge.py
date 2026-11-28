@@ -50,8 +50,23 @@ class Feed:
 
     def ensure(self, symbol):
         with MT5_LOCK:
+            if self.mt5.symbol_select(symbol, True):
+                return
+            # MT5 was closed/restarted since we connected → the old link is dead: reconnect once, then retry
+            if not self.reconnect():
+                raise ValueError('Lost the connection to MT5 — is the MT5 terminal open and logged in? (the bridge reconnects by itself once it is)')
             if not self.mt5.symbol_select(symbol, True):
                 raise ValueError(f'Symbol {symbol!r} not found at your broker. Try --symbol XAUUSDm / GOLD / XAUUSD.r')
+
+    def reconnect(self):
+        with MT5_LOCK:
+            try:
+                self.mt5.shutdown()
+            except Exception:
+                pass
+            ok = bool(self.mt5.initialize())
+            print('[bridge] reconnected to MT5' if ok else f'[bridge] MT5 reconnect failed: {self.mt5.last_error()}')
+            return ok
 
     TZ_FILE = os.path.join(HERE, '.server_tz')
 

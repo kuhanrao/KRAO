@@ -33,6 +33,17 @@ def get(path):
     h.do_GET(); return out['code'], h.wfile.getvalue()
 
 assert get('/api/ping')[0] == 200
+# MT5 restarted while the bridge runs: symbol_select fails until we re-initialize → bridge reconnects by itself
+state = {'alive': False, 'inits': 0}
+fake.symbol_select = lambda s, on: state['alive'] and s == 'XAUUSD'
+fake.shutdown = lambda: None
+def _init():
+    state['inits'] += 1; state['alive'] = True; return True
+fake.initialize = _init
+assert get('/api/klines?tf=M15&count=1')[0] == 200 and state['inits'] == 1
+fake.initialize = lambda: False; state['alive'] = False  # MT5 closed for good → clear message, not "symbol not found"
+c, body = get('/api/price'); assert c == 500 and b'Lost the connection to MT5' in body, body
+fake.initialize = lambda: True; fake.symbol_select = lambda s, on: s == 'XAUUSD'
 c, body = get('/api/klines?tf=H1&count=5'); assert c == 200 and json.loads(body)[0][0] == 1_700_000_000_000
 assert get('/api/klines?tf=M5&count=5')[0] == 200
 assert get('/api/klines?tf=D1')[0] == 400
