@@ -1,1 +1,1 @@
-{"name":"kronos-au","private":true,"type":"module","scripts":{"test":"node test/engine.test.js && node test/data.test.js && python3 test/bridge_test.py"}}
+{"name":"kronos-au","private":true,"type":"module","scripts":{"test":"node test/engine.test.js && node test/data.test.js && node test/ai.test.js && python test/bridge_test.py && python test/trade_test.py"}}

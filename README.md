@@ -48,7 +48,24 @@ The engine uses only **closed** candles, so signals don't repaint. 1 pip = $0.10
 2. From this folder, run `python bridge/mt5_bridge.py`. If your broker names gold differently, add e.g. `--symbol XAUUSDm`, `--symbol GOLD` or `--symbol XAUUSD.r`.
 3. On the PC, open http://localhost:8787. On your phone (same Wi-Fi), open `http://<PC-IP>:8787`. The app finds the bridge automatically and the chip shows **LIVE · MT5**.
 
-The bridge serves the app and a small read-only JSON API (`/api/klines`, `/api/price`). It converts broker server time to UTC automatically (or use `--tz 2`). It never places trades. The PC has to stay on with MT5 running.
+The bridge serves the app and a small JSON API (`/api/klines`, `/api/price`). It converts broker server time to UTC automatically (or use `--tz 2`). By default it is read-only and never places trades. The PC has to stay on with MT5 running.
+
+### 5m entries and MT5 execution
+
+- **Entry timeframe (⚙ → Entry & MT5 execution):** in **5m** mode the analysis is unchanged (4H/1H/15m score, SnR, ATR stop and targets). The 15m trend must also agree with the 4H and 1H, the entry fires on a 5m Heikin Ashi flip or MACD zero-cross, and the engine re-checks a few seconds after every 5m close. **15m** mode is the original behaviour.
+- **Execution:** *Signals only* (default), *One-click* (an **Execute on MT5** button on each new signal) or *Auto* (every new signal is sent at once; keep the page open).
+- Start the bridge with trading allowed, and turn on **Algo Trading** in MT5:
+  `python bridge/mt5_bridge.py --symbol XAUUSD --trade --max-lots 0.10 --max-daily-loss 100`
+- **What the bridge does:**
+  - It sends a market order with the signal's SL. On hedging accounts it splits the order into 3 legs with TP1/TP2/TP3; on netting accounts, or when the lot is too small to split, it sends 1 position with TP3.
+  - It then manages the trade at the broker, even if the page is closed: when price reaches TP1, every remaining leg's stop moves to break-even; at TP2 the stops move to TP1. Any trade still open after 24h is closed.
+- **Safety:**
+  - Orders need the `--trade` flag and a secret token. The PC browser at `http://localhost` picks the token up automatically; on a phone, paste it from the bridge window.
+  - Trade routes have no CORS, so other websites can't call them.
+  - Only one KRONOS trade can be open at a time, and `--max-lots` is a hard cap.
+  - An optional rolling 24h loss limit stops new trades once it is reached.
+  - An order is refused if price has moved more than max(0.5, ¼ of the risk) from the signal.
+- Test it on a demo account first.
 
 **Option B: PAXG feed (no setup).** Binance **PAXG/USDT** is a token backed 1:1 by a troy ounce of LBMA gold, so it tracks spot XAUUSD closely. It's free, needs no key, and works from anywhere. Under **⚙ → Align to your broker's price**, enter your MT5 price once so the levels match your chart. If the MT5 bridge drops out, the app falls back to this feed. If no feed is reachable, it shows clearly labelled **DEMO** data and saves nothing.
 
@@ -63,9 +80,19 @@ It is a static web app: no build step and no server code.
 - **Tests:** `npm test` checks the engine, the SnR zones, data paging and the MT5 bridge.
 
 ### AI analyst setup (optional)
-1. Get an API key at console.anthropic.com and set a monthly spend limit.
-2. Paste the key in **More → Anthropic API key**. It stays in your browser's local storage and is sent only to `api.anthropic.com`.
-3. Open the **AI** tab and tap **Run AI analysis**. The default model is Claude Opus 5.5. Sonnet 5.5 and Haiku 5.5 are faster and cheaper.
+Choose a provider under **⚙ → AI analyst**:
+
+- **Google Gemini (free):**
+  1. Get a key at aistudio.google.com → **Get API key**.
+  2. Paste it in Settings. The model list fills itself from what your key can use; a stable "Flash" model is picked by default.
+  3. Gemini searches the news with Google Search.
+  4. The free tier has daily limits, and Google may use free-tier prompts to improve its products. The app only sends gold chart data.
+  5. Google Search is often **not** included in the free quota. The app then retries without search and gives Gemini the economic calendar (ForexFactory) and recent gold headlines (Google News) that the bridge fetches via `/api/news`. The plan is tagged "No live web search".
+- **Anthropic Claude (paid):**
+  1. Get a key at console.anthropic.com and set a monthly spend limit.
+  2. Paste it in Settings. The default model is Claude Opus 5.5; Sonnet 5.5 and Haiku 5.5 are faster and cheaper.
+
+Each key stays in your browser's local storage and is sent only to its own provider. Then open the **AI** tab and tap **Run AI analysis**.
 
 ## Files
 
@@ -75,7 +102,7 @@ css/style.css         theme
 js/indicators.js      EMA, RSI, MACD, ATR, ADX, Bollinger, Heikin Ashi, swings, pivots
 js/engine.js          confluence scoring, signal builder, trade lifecycle, backtest, stats
 js/data.js            MT5 bridge client, Binance PAXG feed (paged), demo generator
-bridge/mt5_bridge.py  MT5 → app bridge (serves the app + live candles)
+bridge/mt5_bridge.py  MT5 → app bridge (serves the app + live candles; optional order execution with --trade)
 js/ai.js              Claude analyst (web search + structured plan)
 js/app.js             live loop, tracking, rendering, settings
 test/*                engine, SnR, data-paging and bridge tests (npm test)

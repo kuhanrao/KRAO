@@ -3,7 +3,8 @@
 //  • 'paxg' — free, keyless Binance PAXG/USDT (PAX Gold = 1 oz LBMA gold), tracks spot XAUUSD closely;
 //             a user-set offset aligns it with the broker quote.
 const HOSTS = ['https://data-api.binance.vision', 'https://api.binance.com', 'https://api1.binance.com'];
-const TF = { '15m': 9e5, '1h': 36e5, '4h': 144e5 };
+const TF = { '5m': 3e5, '15m': 9e5, '1h': 36e5, '4h': 144e5 };
+const M5_BARS = 5000; // ≈17 days of 5m history (bridge cap) — only fetched when the 5m entry mode is on
 
 let hostIdx = 0;
 async function get(path) {
@@ -51,23 +52,45 @@ async function bridge(cfg, path) {
 const mt5Bars = (cfg, tf, n, sym) => bridge(cfg, `/api/klines?tf=${tf}&count=${n}${sym ? '&symbol=' + encodeURIComponent(sym) : ''}`)
   .then(a => a.map(k => ({ t: k[0], o: k[1], h: k[2], l: k[3], c: k[4], v: k[5] })));
 export const pingBridge = cfg => bridge(cfg, '/api/ping');
+// Economic calendar + gold headlines (fetched by the bridge; used by the AI tab when it can't search the web)
+export const marketNews = cfg => bridge(cfg, '/api/news');
+
+// ---- MT5 order execution (bridge started with --trade). Same-origin only: open the app from the bridge. ----
+async function tradeCall(cfg, path, body) {
+  const r = await fetch(bridgeBase(cfg) + path, {
+    method: body ? 'POST' : 'GET', cache: 'no-store', body: body ? JSON.stringify(body) : undefined,
+    headers: { 'Content-Type': 'application/json', 'X-Kronos-Token': cfg.tradeToken || '' },
+  });
+  const j = await r.json().catch(() => ({ error: 'MT5 bridge HTTP ' + r.status }));
+  if (!r.ok || j.error) throw new Error(j.error || 'MT5 bridge HTTP ' + r.status);
+  return j;
+}
+export const trade = {
+  token: cfg => bridge(cfg, '/api/trade/token'),          // only answers a page opened at http://localhost
+  status: cfg => tradeCall(cfg, '/api/trade/status'),
+  order: (cfg, o) => tradeCall(cfg, '/api/trade/order', o),
+  close: (cfg, id) => tradeCall(cfg, '/api/trade/close', { id }),
+};
 
 export async function loadMarket(cfg) {
+  const want5 = cfg.entryTf === 'm5';
   if (cfg.source === 'mt5') {
-    const [m15, h1, h4, eur] = await Promise.all([
+    const [m5, m15, h1, h4, eur] = await Promise.all([
+      want5 ? mt5Bars(cfg, 'M5', M5_BARS) : null,
       mt5Bars(cfg, 'M15', 2000), mt5Bars(cfg, 'H1', 1000), mt5Bars(cfg, 'H4', 500),
       mt5Bars(cfg, 'H1', 100, cfg.eurSymbol || 'EURUSD').catch(() => null),
     ]);
-    return { m15, h1, h4, eur, demo: false, source: 'MT5 · ' + (cfg.symbolLabel || 'broker feed') };
+    return { m5, m15, h1, h4, eur, demo: false, source: 'MT5 · ' + (cfg.symbolLabel || 'broker feed') };
   }
   const off = cfg.offset || 0;
-  const [m15, h1, h4, eur] = await Promise.all([
+  const [m5, m15, h1, h4, eur] = await Promise.all([
+    want5 ? klines('PAXGUSDT', '5m', M5_BARS, off) : null,
     klines('PAXGUSDT', '15m', 2000, off),
     klines('PAXGUSDT', '1h', 1000, off),
     klines('PAXGUSDT', '4h', 500, off),
     klines('EURUSDT', '1h', 100).catch(() => null), // USD-strength proxy (EUR up ⇒ USD down ⇒ gold-supportive)
   ]);
-  return { m15, h1, h4, eur, demo: false, source: off ? 'PAXG · broker-aligned' : 'PAXG spot feed' };
+  return { m5, m15, h1, h4, eur, demo: false, source: off ? 'PAXG · broker-aligned' : 'PAXG spot feed' };
 }
 
 export async function livePrice(cfg) {
@@ -99,7 +122,17 @@ export function demoMarket(seed = 7, base = 4150) {
     }
     return out;
   };
-  return { m15: m15.slice(-2000), h1: agg(TF['1h']).slice(-1000), h4: agg(TF['4h']), eur: null, demo: true, source: 'DEMO · feed offline' };
+  // 5m bars: split each 15m bar into 3 sub-bars whose combined OHLC equals the parent exactly
+  const m5 = [];
+  for (const b of m15.slice(-Math.ceil(M5_BARS / 3))) {
+    const p = [b.o, b.l + rnd() * (b.h - b.l), b.l + rnd() * (b.h - b.l), b.c];
+    const kh = Math.floor(rnd() * 3), kl = Math.floor(rnd() * 3);
+    for (let k = 0; k < 3; k++) {
+      const o = p[k], c = p[k + 1];
+      m5.push({ t: b.t + k * TF['5m'], o, c, h: k === kh ? b.h : Math.max(o, c), l: k === kl ? b.l : Math.min(o, c), v: b.v / 3 });
+    }
+  }
+  return { m5, m15: m15.slice(-2000), h1: agg(TF['1h']).slice(-1000), h4: agg(TF['4h']), eur: null, demo: true, source: 'DEMO · feed offline' };
 }
 
 export { TF };

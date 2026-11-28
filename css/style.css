@@ -164,3 +164,11 @@ nav.tabs button svg{width:22px;height:22px;stroke:currentColor;fill:none;stroke-
 nav.tabs button.on{color:var(--gold2);background:var(--gold-d)}
 .view{display:none}.view.on{display:block}
 .toast{position:fixed;top:16px;left:50%;transform:translateX(-50%);background:var(--card2);border:1px solid #5a4520;color:var(--gold2);padding:10px 16px;border-radius:12px;z-index:60;font-weight:600;display:none;max-width:90vw}
+
+/* MT5 execution block on the signal card */
+.exec{margin:12px 0 4px;padding:12px 14px;border:1px solid var(--line2);border-radius:14px;background:var(--bg2);font-size:13.5px}
+.exec-row{display:flex;justify-content:space-between;align-items:center;gap:10px;margin-top:8px;flex-wrap:wrap}
+
+/* settings gear: lit while Settings is open */
+#gear.on{background:var(--gold-d);box-shadow:0 0 0 1px #5a4520 inset}
+#gear.on svg{stroke:var(--gold2)}

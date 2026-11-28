@@ -1,8 +1,8 @@
 // KRONOS·AU — app controller: live loop, signal lifecycle, rendering.
-import { loadMarket, demoMarket, livePrice, price as paxgPrice, pingBridge } from './data.js';
-import { precompute, evaluate, buildSignal, step, backtest, stats, DEFAULTS, PIP, pips } from './engine.js';
+import { loadMarket, demoMarket, livePrice, price as paxgPrice, pingBridge, trade, marketNews } from './data.js';
+import { precompute, evaluate, buildSignal, step, backtest, stats, DEFAULTS, PIP, pips, ENTRY_TF, lastClosed as lastBar } from './engine.js';
 import { dailyPivots } from './indicators.js';
-import { analyse } from './ai.js';
+import { analyse, geminiModels } from './ai.js';
 
 // ---------- state & storage ----------
 const LS = {
@@ -10,11 +10,16 @@ const LS = {
   set(k, v) { try { localStorage.setItem('kronos.' + k, JSON.stringify(v)); } catch { /* private mode */ } },
 };
 const cfg = Object.assign({ source: null, bridgeUrl: '', offset: 0, tvSymbol: 'OANDA:XAUUSD', minScore: DEFAULTS.minScore, avoidRollover: true,
-  notify: false, apiKey: '', model: 'claude-opus-5-5', balance: '', riskPct: '1' }, LS.get('cfg', {}));
+  notify: false, apiKey: '', model: 'claude-opus-5-5', balance: '', riskPct: '1',
+  entryTf: 'm5', execMode: 'off', lots: '0.03', tradeToken: '', aiProvider: null, gemKey: '', gemModel: '' }, LS.get('cfg', {}));
+if (!cfg.aiProvider) cfg.aiProvider = cfg.apiKey ? 'anthropic' : 'gemini'; // keep existing Claude users on Claude
+const aiKey = () => cfg.aiProvider === 'gemini' ? cfg.gemKey : cfg.apiKey;
 const saveCfg = () => LS.set('cfg', cfg);
 let history = LS.get('signals', []);
 let mkt = null, P = null, lastPx = null, isDemo = false, lastEval = null, srcLabel = '', ai = LS.get('ai', null);
-const opts = () => ({ ...DEFAULTS, minScore: cfg.minScore, avoidRollover: cfg.avoidRollover });
+let tstat = null, tstatErr = ''; // last MT5 trade status from the bridge
+const opts = () => ({ ...DEFAULTS, minScore: cfg.minScore, avoidRollover: cfg.avoidRollover, entryTf: cfg.entryTf });
+const ET = () => ENTRY_TF[cfg.entryTf === 'm5' && P?.m5 ? 'm5' : 'm15'];
 
 const $ = s => document.querySelector(s);
 const f2 = v => v == null || isNaN(v) ? '—' : v.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
@@ -32,13 +37,23 @@ const view = () => document.querySelector('.view.on').id.slice(2);
 function go(v) {
   document.querySelectorAll('nav.tabs button').forEach(x => x.classList.toggle('on', x.dataset.v === v));
   document.querySelectorAll('.view').forEach(x => x.classList.toggle('on', x.id === 'v-' + v));
-  window.scrollTo(0, 0); render();
+  $('#gear').classList.toggle('on', v === 'settings');
+  render();
+  // Settings has no bottom tab: jump straight to its content so it's obvious it opened (on small screens the
+  // header + price card would otherwise fill the whole view)
+  if (v === 'settings') $('#v-settings').scrollIntoView({ block: 'start' }); else window.scrollTo(0, 0);
 }
 document.querySelectorAll('nav.tabs button').forEach(b => b.onclick = () => go(b.dataset.v));
-$('#gear').onclick = () => go('settings');
+$('#gear').onclick = () => go(view() === 'settings' ? 'signal' : 'settings'); // tap again to go back
 
 // ---------- data loop ----------
+let refreshing = false;
 async function refreshMarket() {
+  if (refreshing) return;
+  refreshing = true;
+  try { await loadAndScan(); } finally { refreshing = false; }
+}
+async function loadAndScan() {
   try {
     mkt = await loadMarket(cfg); isDemo = false; srcLabel = mkt.source;
   } catch (e) {
@@ -58,7 +73,7 @@ async function refreshPrice() {
   if (isDemo || !mkt || document.hidden) return;
   try {
     lastPx = await livePrice(/PAXG/.test(srcLabel) ? { ...cfg, source: 'paxg' } : cfg);
-    const b = mkt.m15.at(-1); b.c = lastPx; b.h = Math.max(b.h, lastPx); b.l = Math.min(b.l, lastPx);
+    for (const b of [mkt.m15.at(-1), mkt.m5?.at(-1)]) if (b) { b.c = lastPx; b.h = Math.max(b.h, lastPx); b.l = Math.min(b.l, lastPx); }
     for (const sg of history) if (sg.status === 'RUNNING' && !sg.demo && Date.now() - sg.sent < 9e5 + 6e4) {
       sg.ext = sg.ext || { h: sg.entry, l: sg.entry }; sg.ext.h = Math.max(sg.ext.h, lastPx); sg.ext.l = Math.min(sg.ext.l, lastPx);
     }
@@ -86,18 +101,88 @@ function trackSignals() {
 }
 
 function scan() {
-  const i = P.m15.c.length - 2; // last CLOSED 15m bar
+  const i = lastBar(P, opts()); // last CLOSED bar of the entry timeframe (5m or 15m)
   lastEval = evaluate(P, i, opts(), { eurChg: eurChange(), ai: ai?.plan ? { bias: ai.plan.bias, at: ai.at } : null });
   if (!lastEval) return;
-  const lastClosed = history.filter(s => s.demo === isDemo && s.status === 'CLOSED').at(-1);
-  const cooling = lastClosed && lastClosed.closedAt > lastEval.t - 4 * 9e5;
+  const lastDone = history.filter(s => s.demo === isDemo && s.status === 'CLOSED').at(-1);
+  const cooling = lastDone && lastDone.closedAt > lastEval.t - 36e5; // 1h pause after a trade closes
   if (lastEval.ok && !running() && !cooling && !history.some(s => s.id === `${lastEval.t}-${lastEval.dir}`)) {
     const sig = buildSignal(P, lastEval, opts(), lastPx);
     sig.sent = Date.now(); sig.demo = isDemo;
     history.push(sig);
-    if (!isDemo) LS.set('signals', history.filter(s => !s.demo));
+    saveHist();
     notify(`NEW XAUUSD ${sig.dir} @ ${f2(sig.entry)} · SL ${f2(sig.sl)} · TP1 ${f2(sig.tp[0])}`);
+    if (cfg.execMode === 'auto' && tradeReady()) execute(sig, 'auto');
   }
+}
+const saveHist = () => { if (!isDemo) LS.set('signals', history.filter(s => !s.demo)); };
+
+// ---------- MT5 execution (via the bridge, started with --trade) ----------
+const tradeReady = () => cfg.source === 'mt5' && !isDemo && !/offline/.test(srcLabel);
+const maxSlip = s => +Math.max(0.5, 0.25 * s.risk).toFixed(2); // max price drift from the signal before we refuse
+const orderLots = s => lotSize(s) ?? Math.max(0.01, +cfg.lots || 0.03);
+const canClick = s => s.status === 'RUNNING' && !s.hit && !s.demo && (!s.exec || s.exec.status === 'error')
+  && Math.abs(lastPx - s.entry) <= maxSlip(s) && Date.now() - s.sent < 15 * 6e4;
+
+async function ensureToken() {
+  if (cfg.tradeToken) return;
+  try { cfg.tradeToken = (await trade.token(cfg)).token; saveCfg(); } catch { /* phone: user pastes it */ }
+}
+
+async function execute(sig, how) {
+  if (sig.exec && sig.exec.status !== 'error') return;
+  const volume = orderLots(sig);
+  sig.exec = { status: 'sending', how, at: Date.now(), volume }; renderSignal();
+  try {
+    if (!tradeReady()) throw new Error('MT5 bridge is not the live data source');
+    await ensureToken();
+    const r = await trade.order(cfg, { id: sig.id, side: sig.dir, volume, sl: +sig.sl0.toFixed(2), tp: sig.tp.map(t => +t.toFixed(2)), ref: sig.entry, max_slip: maxSlip(sig) });
+    sig.exec = { status: 'filled', how, at: Date.now(), volume, entry: r.entry, legs: r.legs, tickets: r.tickets, warn: r.warning || '' };
+    notify(`MT5 ${sig.dir} ${volume.toFixed(2)} lot filled @ ${f2(r.entry)}${r.warning ? ' · ' + r.warning : ''}`);
+  } catch (e) {
+    sig.exec = { status: 'error', how, at: Date.now(), volume, msg: e.message };
+    if (/token/.test(e.message)) { cfg.tradeToken = ''; saveCfg(); }
+    notify('MT5 order not placed: ' + e.message);
+  }
+  saveHist(); renderSignal(); refreshTrade();
+}
+
+async function closeOnMt5(sig) {
+  if (!confirm(`Close the ${sig.dir} trade on MT5 now at market?`)) return;
+  try { await trade.close(cfg, sig.id); sig.exec.closedManually = Date.now(); saveHist(); toast('Closed on MT5'); }
+  catch (e) { toast('Close failed: ' + e.message); }
+  refreshTrade();
+}
+
+async function refreshTrade() {
+  const live = history.some(s => s.exec?.status === 'filled' && !s.exec.done);
+  if (!tradeReady() || (cfg.execMode === 'off' && !live) || document.hidden) return;
+  try {
+    await ensureToken();
+    tstat = await trade.status(cfg); tstatErr = '';
+    for (const s of history) if (s.exec?.status === 'filled' && !s.exec.done && !tstat.open.some(g => g.id === s.id)) { s.exec.done = Date.now(); saveHist(); }
+  } catch (e) { tstat = null; tstatErr = e.message; }
+  if (view() === 'signal') renderSignal();
+}
+const brokerGroup = s => tstat?.open.find(g => g.id === s.id);
+
+function execBlock(s) {
+  const ex = s.exec, g = brokerGroup(s);
+  if (s.demo) return '';
+  if (ex?.status === 'sending') return `<div class="exec"><span class="spin"></span> Sending ${ex.volume.toFixed(2)} lot to MT5…</div>`;
+  if (ex?.status === 'filled') {
+    const head = `<b class="up">✅ MT5 filled</b> ${ex.volume.toFixed(2)} lot @ <b class="num">${f2(ex.entry)}</b> · ${ex.legs} leg${ex.legs > 1 ? 's' : ''} · ${ex.how === 'auto' ? 'auto' : 'one-click'}`;
+    const warn = ex.warn ? `<div class="dim" style="font-size:12.5px">⚠ ${esc(ex.warn)}</div>` : '';
+    if (g) return `<div class="exec">${head}${warn}<div class="exec-row"><span class="muted">At broker: ${g.legs} open · ${g.volume.toFixed(2)} lot · SL ${f2(g.sl)} · P/L <b class="num ${g.profit < 0 ? 'dn' : 'up'}">${g.profit.toFixed(2)} ${esc(tstat.account?.currency || '')}</b></span>
+      <button class="btn" data-act="close" data-id="${esc(s.id)}" style="color:var(--sell)">Close on MT5</button></div></div>`;
+    return `<div class="exec">${head}${warn}<div class="dim" style="font-size:12.5px">${ex.done ? 'Closed at the broker.' : tstatErr ? 'Broker status: ' + esc(tstatErr) : 'Checking broker status…'}</div></div>`;
+  }
+  const err = ex?.status === 'error' ? `<div class="warnbox" style="margin:8px 0 0">MT5 order not placed: ${esc(ex.msg)}</div>` : '';
+  if (cfg.execMode === 'off') return err;
+  if (!tradeReady()) return `<div class="exec dim" style="font-size:12.5px">Execution needs the MT5 bridge as the live data source.</div>${err}`;
+  if (canClick(s)) return `<div class="exec"><button class="btn primary block" data-act="exec" data-id="${esc(s.id)}">${ex ? 'Retry' : 'Execute'} ${s.dir} ${orderLots(s).toFixed(2)} lot on MT5</button>
+    <div class="dim" style="font-size:12px;margin-top:6px">Market order with SL ${f2(s.sl0)} and TP1–3. Refused if price is more than ${maxSlip(s).toFixed(2)} away from the signal.</div></div>${err}`;
+  return `${err}<div class="exec dim" style="font-size:12.5px">${s.hit ? 'TP1 already passed' : Date.now() - s.sent >= 15 * 6e4 ? 'Signal older than 15 min' : 'Price moved too far from the entry'}, so it can't be executed now.</div>`;
 }
 
 function eurChange() {
@@ -115,10 +200,17 @@ function notify(msg) {
 }
 
 // ---------- header: chrono dial + price hero ----------
+let lastBucket = 0;
 function tickDial() {
-  const ms = 9e5 - (Date.now() % 9e5), frac = 1 - ms / 9e5, s = Math.floor(ms / 1000);
+  const per = cfg.entryTf === 'm5' ? 3e5 : 9e5, now = Date.now();
+  const ms = per - (now % per), frac = 1 - ms / per, s = Math.floor(ms / 1000);
   $('#dialArc').setAttribute('stroke-dasharray', `${(frac * 106.8).toFixed(1)} 107`);
   $('#dialTxt').textContent = `${Math.floor(s / 60)}:${String(s % 60).padStart(2, '0')}`;
+  $('#dial').title = `Next ${per === 3e5 ? '5m' : '15m'} candle`;
+  // re-scan a few seconds after every entry-TF candle closes, so 5m entries aren't up to a minute late
+  const bucket = Math.floor((now - 4000) / per);
+  if (lastBucket && bucket !== lastBucket && mkt && !document.hidden) refreshMarket();
+  lastBucket = bucket;
 }
 setInterval(tickDial, 1000); tickDial();
 
@@ -158,7 +250,7 @@ function lotSize(s) {
 function signalCard(s) {
   const live = s.status === 'RUNNING', sg = s.dir === 'BUY' ? 1 : -1;
   const fl = live ? pips(sg * (lastPx - s.entry)) : s.pips;
-  const tags = [`<span class="tag">Confidence ${s.conf}%</span>`];
+  const tags = [`<span class="tag">Confidence ${s.conf}%</span>`, `<span class="tag">${s.entryTf === 'm5' ? '5m' : '15m'} entry</span>`];
   if (s.demo) tags.push('<span class="tag bad">DEMO DATA</span>');
   if (live && !s.hit) tags.push('<span class="tag">Live · awaiting TP1</span>');
   if (s.hit) tags.push(`<span class="tag ok">TP${s.hit} hit${s.be ? ' · SL at break-even' : ''}${s.hit >= 2 ? ' · trailing' : ''}</span>`);
@@ -181,6 +273,7 @@ function signalCard(s) {
       ${rung('sl' + (s.be ? ' be' : ''), slK, s.sl, s.be ? 'risk-free' : (s.slWhy || '') + ` · ${pips(s.risk)} pip`)}
     </div>
     ${live ? `<div class="progress"><i style="left:${pos}%"></i></div><div class="pscale"><span>STOP</span><span>ENTRY → TARGETS</span><span>TP3</span></div>` : ''}
+    ${execBlock(s)}
     <ul class="why-list">${s.reasons.map(r => `<li>${esc(r)}</li>`).join('')}</ul>
     <div class="foot"><span class="muted" style="font-size:13px">⏱ ${fmtT(s.sent)}${lot ? ` · Lot <b class="num au">${lot.toFixed(2)}</b>` : ''}</span><button class="btn" data-copy="${esc(all)}">⧉ Copy all</button></div>
   </section>`;
@@ -202,7 +295,7 @@ function renderSignal() {
         <circle cx="75" cy="75" r="62" fill="none" stroke="${col}" stroke-width="10" stroke-linecap="round" stroke-dasharray="${(C * a).toFixed(1)} ${C}" transform="rotate(-90 75 75)"/>
         <g class="sweep"><line x1="75" y1="75" x2="75" y2="20" stroke="#e9b94955" stroke-width="2"/></g></svg>
         <div class="c"><div><b class="${e.total >= 0 ? 'up' : 'dn'}">${sgnp(Math.round(e.total))}</b><span class="label">lean ${e.dir}</span></div></div></div>
-      <p class="muted" style="text-align:center;font-size:13.5px">A signal fires when the score reaches ±${cfg.minScore} (gold tick), 4H and 1H agree, a 15m trigger prints and there's room before the next SnR zone.</p>
+      <p class="muted" style="text-align:center;font-size:13.5px">A signal fires when the score reaches ±${cfg.minScore} (gold tick), ${e.entryTf === 'm5' ? '4H, 1H and 15m agree, a 5m' : '4H and 1H agree, a 15m'} trigger prints and there's room before the next SnR zone.${cfg.execMode !== 'off' ? ` <b class="au">Execution: ${cfg.execMode === 'auto' ? 'AUTO' : 'one-click'}</b>` : ''}</p>
       <ul class="checks">${e.blockers.length ? e.blockers.map(b => `<li>⏳ <span>${esc(b)}</span></li>`).join('') : '<li>✅ All conditions met; the signal fires on the next scan</li>'}
         ${above ? `<li>🟥 <span>Resistance ${zr(above)} <span class="dim">· ${pips(above.lo - lastPx)} pip above</span></span></li>` : ''}
         ${below ? `<li>🟩 <span>Support ${zr(below)} <span class="dim">· ${pips(lastPx - below.hi)} pip below</span></span></li>` : ''}
@@ -311,10 +404,10 @@ function renderLevels() {
     <section class="card"><h3 class="sec">Confluence score</h3>
       <div class="kv"><div><span class="label">Technical</span><b>${sgnp(Math.round(e.tech))}</b></div><div><span class="label">SnR</span><b>${sgnp(Math.round(e.snrAdj))}</b></div>
         <div><span class="label">Fundamental</span><b>${sgnp(Math.round(e.fundAdj))}</b></div><div><span class="label">Total</span><b class="${e.total >= 0 ? 'up' : 'dn'}">${sgnp(Math.round(e.total))}</b></div></div>
-      <p class="dim" style="font-size:12.5px;margin-top:10px">Weights: 4H 40% · 1H 35% · 15m 25%. A signal fires at ±${cfg.minScore}.</p></section>
+      <p class="dim" style="font-size:12.5px;margin-top:10px">Weights: 4H 40% · 1H 35% · 15m 25%. A signal fires at ±${cfg.minScore}.${e.s5 ? ' Entry timed on 5m.' : ''}</p></section>
     <section class="card scroll"><h3 class="sec">Timeframes</h3><table>
       <tr><th>TF</th><th>Trend</th><th class="r">RSI</th><th class="r">MACD</th><th class="r">ADX</th><th>HA</th><th class="r">Score</th></tr>
-      ${trow('4H', e.s4)}${trow('1H', e.s1)}${trow('15m', e.s15)}</table>
+      ${trow('4H', e.s4)}${trow('1H', e.s1)}${trow('15m', e.s15)}${e.s5 ? trow('5m · entry', e.s5) : ''}</table>
       <p class="dim" style="font-size:12.5px;margin-top:8px">ATR(15m) ${f2(e.atr)} ≈ ${pips(e.atr)} pip · ${esc(e.sess.name)} session</p></section>
     ${piv ? `<section class="card"><h3 class="sec">Daily pivots</h3><div class="kv">${['R2', 'R1', 'P', 'S1', 'S2', 'PDH', 'PDL'].map(k => `<div><span class="label">${k}</span><b class="num ${piv[k] > lastPx ? 'dn' : 'up'}">${f2(piv[k])}</b></div>`).join('')}</div></section>` : ''}
     <section class="card"><h3 class="sec">Fundamentals</h3>
@@ -390,10 +483,10 @@ function runBacktest() {
   setTimeout(() => {
     const { trades } = backtest(P, opts()), st = stats(trades);
     let eq = 0; const pts = trades.map(t => ({ t: t.sent, v: (eq += t.pips), d: t.pips, dir: t.dir, res: t.result }));
-    const span = ((P.m15.c.at(-1).t - P.m15.c[210].t) / 864e5).toFixed(1);
+    const bt = (cfg.entryTf === 'm5' && P.m5 ? P.m5 : P.m15).c, span = ((bt.at(-1).t - bt[210].t) / 864e5).toFixed(1);
     $('#btSlot').innerHTML = `
       ${isDemo ? '<div class="warnbox">This ran on DEMO (synthetic) data because the live feed is offline, so these numbers say nothing about real gold.</div>' : ''}
-      <section class="card gold bighero"><div class="label">Backtest · ${span} days · ${st.n} trades · ${esc(srcLabel)}</div><b class="${st.total < 0 ? 'dn' : 'up'}">${sgnp(st.total)} pip</b></section>
+      <section class="card gold bighero"><div class="label">Backtest · ${ET().label} entry · ${span} days · ${st.n} trades · ${esc(srcLabel)}</div><b class="${st.total < 0 ? 'dn' : 'up'}">${sgnp(st.total)} pip</b></section>
       <div class="kv" style="margin-bottom:14px"><div><span class="label">Win rate</span><b>${st.winRate}%</b></div><div><span class="label">Profit factor</span><b>${st.pf}</b></div>
         <div><span class="label">TP1 / TP2 / TP3</span><b class="up">${st.tp1} / ${st.tp2} / ${st.tp3}</b></div><div><span class="label">SL / Max DD</span><b class="dn">${st.sl} / ${st.maxDD}</b></div></div>
       <section class="card"><h3 class="sec">Equity (pips)</h3><div id="eqChart"></div></section>
@@ -414,8 +507,12 @@ function md(s) {
     return `<p>${p.replace(/\n/g, '<br>')}</p>`;
   }).join('').replace(/\*\*(.+?)\*\*/g, '<strong>$1</strong>');
 }
+let aiBusy = '';  // progress text while an analysis runs (so background re-renders don't hide it)
 function renderAI() {
-  if (!ai) { $('#aiSlot').innerHTML = cfg.apiKey ? '' : '<div class="warnbox">Add your Anthropic API key in Settings (⚙ at the top) to turn on the AI analyst. Everything else works without it.</div>'; return; }
+  if (aiBusy) { $('#aiSlot').innerHTML = `<div class="card"><span class="spin"></span> ${esc(aiBusy)}</div>`; return; }
+  if (!ai) { $('#aiSlot').innerHTML = aiKey() ? '' : `<div class="warnbox">${cfg.aiProvider === 'gemini'
+    ? 'Add a free Gemini API key in Settings (⚙ at the top → AI analyst) to turn on the AI analyst. Get one at aistudio.google.com → Get API key.'
+    : 'Add your Anthropic API key in Settings (⚙ at the top) to turn on the AI analyst.'} Everything else works without it.</div>`; return; }
   const p = ai.plan || {}, act = p.action || '—';
   const rg = (k, v, cls = '') => v ? `<div class="rung ${cls}"><span class="k">${k}</span><span class="v" data-copy="${(+v).toFixed(2)}">${f2(+v)}<span class="cp">⧉</span></span><span class="why"></span></div>` : '';
   $('#aiSlot').innerHTML = `
@@ -423,7 +520,8 @@ function renderAI() {
       <div class="sig-banner ${act === 'BUY' || act === 'SELL' ? act : ''}" ${act === 'WAIT' ? 'style="border-left:4px solid var(--gold);background:linear-gradient(90deg,var(--gold-d),transparent)"' : ''}>
         <div><div class="label">AI plan · ${fmtT(ai.at)}</div><div class="side" ${act === 'WAIT' ? 'style="color:var(--gold)"' : ''}>${esc(act)}</div></div>
         <div class="pnl"><div class="label">Confidence</div><b class="au">${p.confidence ?? '—'}%</b></div></div>
-      <div class="tags"><span class="tag ${p.news_risk === 'HIGH' ? 'bad' : p.news_risk === 'LOW' ? 'ok' : ''}">News risk ${esc(p.news_risk || '—')}</span><span class="tag">Bias ${p.bias ?? '—'}</span><span class="tag">${esc(ai.model || '')}</span></div>
+      <div class="tags"><span class="tag ${p.news_risk === 'HIGH' ? 'bad' : p.news_risk === 'LOW' ? 'ok' : ''}">News risk ${esc(p.news_risk || '—')}</span><span class="tag">Bias ${p.bias ?? '—'}</span><span class="tag">${esc(ai.model || '')}</span>
+        ${ai.searched === false ? `<span class="tag bad">${ai.newsFeed ? 'No live web search · calendar + headlines only' : 'No live news'}</span>` : ''}</div>
       ${p.summary ? `<p style="margin-bottom:12px">${esc(p.summary)}</p>` : ''}
       <div class="ladder">${rg('TP 3', p.tp3, 'tp')}${rg('TP 2', p.tp2, 'tp')}${rg('TP 1', p.tp1, 'tp')}${rg('ENTRY', p.entry, 'entry')}${rg('STOP', p.sl, 'sl')}</div>
       ${p.drivers?.length ? `<h3 class="sec" style="margin-top:12px">Drivers</h3><ul class="why-list">${p.drivers.map(d => `<li>${esc(d)}</li>`).join('')}</ul>` : ''}
@@ -445,9 +543,20 @@ $('#aiRun').onclick = async () => {
     eurusd_24h_pct: eurChange() == null ? null : +eurChange().toFixed(2),
   };
   try {
-    ai = await analyse({ apiKey: cfg.apiKey, model: cfg.model, snapshot, onStatus: s => $('#aiSlot').innerHTML = `<div class="card"><span class="spin"></span> ${esc(s)}</div>` });
+    const gem = cfg.aiProvider === 'gemini';
+    if (gem && cfg.gemKey && (!cfg.gemModel || $('#gemModel').options.length < 2)) await loadGemModels();
+    // backup models if Google says the chosen one is overloaded: same family first (list is already best-first)
+    // backups when Google says the chosen model is busy/slow: the next full Flash model, then a (usually idle) Flash Lite
+    const others = gem ? [...$('#gemModel').options].map(o => o.value).filter(v => v && v !== cfg.gemModel && /flash/.test(v) && !/preview|exp/.test(v)) : [];
+    const alternates = [others.find(v => !/lite/.test(v)), others.find(v => /lite/.test(v))].filter(Boolean);
+    // calendar + headlines from the bridge (free); only needed when the model can't search, but cheap to include
+    const news = await marketNews(cfg).catch(() => null);
+    const t0 = Date.now(), tick = setInterval(() => { if (aiBusy) { aiBusy = aiBusy.replace(/ · \d+s$/, '') + ` · ${Math.round((Date.now() - t0) / 1000)}s`; renderAI(); } }, 1000);
+    try {
+      ai = await analyse({ provider: cfg.aiProvider, apiKey: aiKey(), model: gem ? cfg.gemModel : cfg.model, alternates, snapshot, news, onStatus: s => { aiBusy = s; renderAI(); } });
+    } finally { clearInterval(tick); aiBusy = ''; }
     LS.set('ai', ai); scan();
-  } catch (err) { $('#aiSlot').innerHTML = `<div class="warnbox">${esc(err.message || err)}</div>`; btn.disabled = false; return; }
+  } catch (err) { aiBusy = ''; $('#aiSlot').innerHTML = `<div class="warnbox">${esc(err.message || err)}</div>`; btn.disabled = false; return; }
   btn.disabled = false; renderAI();
 };
 
@@ -458,9 +567,41 @@ function renderSettings() {
   $('#bridgeUrl').value = cfg.bridgeUrl; $('#tvSymbol').value = cfg.tvSymbol;
   $('#minScore').value = cfg.minScore; $('#minScoreV').textContent = cfg.minScore;
   $('#avoidRoll').checked = cfg.avoidRollover; $('#notify').checked = cfg.notify;
-  $('#apiKey').value = cfg.apiKey; $('#model').value = cfg.model; $('#balance').value = cfg.balance; $('#riskPct').value = cfg.riskPct;
+  $('#apiKey').value = cfg.apiKey; $('#model').value = cfg.model; $('#gemKey').value = cfg.gemKey;
+  document.querySelectorAll('#aiSeg button').forEach(b => b.classList.toggle('on', b.dataset.p === cfg.aiProvider));
+  $('#geminiBox').style.display = cfg.aiProvider === 'gemini' ? '' : 'none'; $('#claudeBox').style.display = cfg.aiProvider === 'gemini' ? 'none' : '';
+  if (cfg.aiProvider === 'gemini' && cfg.gemKey && $('#gemModel').options.length < 2) loadGemModels(); $('#balance').value = cfg.balance; $('#riskPct').value = cfg.riskPct;
   $('#offsetInfo').textContent = `Current offset: ${cfg.offset >= 0 ? '+' : ''}${(+cfg.offset).toFixed(2)} (PAXG → your broker). Set it while the market is open.`;
+  document.querySelectorAll('#entrySeg button').forEach(b => b.classList.toggle('on', b.dataset.e === cfg.entryTf));
+  document.querySelectorAll('#execSeg button').forEach(b => b.classList.toggle('on', b.dataset.x === cfg.execMode));
+  $('#execInfo').innerHTML = { off: 'Signals only: nothing is sent to MT5.',
+    click: 'Each new signal shows an <b>Execute on MT5</b> button. Nothing is sent until you press it.',
+    auto: '<b class="dn">AUTO:</b> every new signal is sent to MT5 as soon as it fires. Keep this page open (the PC or phone must stay awake). The bridge manages stops even if the page closes.' }[cfg.execMode];
+  $('#lots').value = cfg.lots; $('#tradeToken').value = cfg.tradeToken;
 }
+document.querySelectorAll('#entrySeg button').forEach(b => b.onclick = () => {
+  cfg.entryTf = b.dataset.e; saveCfg(); renderSettings(); refreshMarket(); toast(`Entry timeframe: ${cfg.entryTf === 'm5' ? '5m' : '15m'}`);
+});
+document.querySelectorAll('#execSeg button').forEach(b => b.onclick = () => {
+  const x = b.dataset.x;
+  if (x === 'auto' && cfg.execMode !== 'auto' && !confirm('AUTO mode sends every new signal to your MT5 account as a market order, without asking.\n\nTry it on a demo account first. Turn it on?')) return;
+  cfg.execMode = x; saveCfg(); renderSettings(); refreshTrade();
+});
+$('#lots').onchange = e => { cfg.lots = e.target.value; saveCfg(); };
+$('#tradeToken').onchange = e => { cfg.tradeToken = e.target.value.trim(); saveCfg(); };
+$('#tradeCheck').onclick = async () => {
+  const m = $('#tradeMsg'); m.innerHTML = '<span class="spin"></span>';
+  try {
+    if (cfg.source !== 'mt5') throw new Error('switch the data source to MT5 bridge first');
+    await ensureToken();
+    const s = await trade.status(cfg), a = s.account || {};
+    const probs = [!s.enabled && 'the bridge is read-only: restart it with <code>--trade</code>', !s.connected && 'MT5 is not connected to the broker',
+      !s.algo && 'turn on <b>Algo Trading</b> in the MT5 toolbar'].filter(Boolean);
+    m.innerHTML = `<div class="${probs.length ? 'warnbox' : 'okbox'}">${probs.length ? '⚠ ' + probs.join('; ') : '✅ Ready to trade'}<br>
+      Account ${esc(a.login)} · ${esc(a.server)} · <b>${a.real ? 'REAL MONEY' : 'demo'}</b> · ${a.hedging ? 'hedging (3 legs)' : 'netting (1 position)'}<br>
+      Balance ${f2(a.balance)} ${esc(a.currency)} · max ${s.limits.max_lots} lots/trade${s.limits.max_daily_loss != null ? ` · 24h loss limit ${s.limits.max_daily_loss} (used ${s.limits.loss_24h})` : ''} · min lot ${s.volume_min}</div>`;
+  } catch (e) { m.innerHTML = `<div class="warnbox">Can't trade yet: ${esc(e.message)}${/token/.test(e.message) ? '. On a phone, paste the token from the bridge window above.' : ''}</div>`; }
+};
 document.querySelectorAll('#srcSeg button').forEach(b => b.onclick = () => { cfg.source = b.dataset.s; saveCfg(); renderSettings(); refreshMarket(); });
 $('#testBridge').onclick = async () => {
   const m = $('#bridgeMsg'); m.innerHTML = '<span class="spin"></span>';
@@ -475,6 +616,26 @@ $('#avoidRoll').onchange = e => { cfg.avoidRollover = e.target.checked; saveCfg(
 $('#notify').onchange = async e => { cfg.notify = e.target.checked; saveCfg(); if (cfg.notify && 'Notification' in window && Notification.permission === 'default') await Notification.requestPermission(); };
 $('#apiKey').onchange = e => { cfg.apiKey = e.target.value.trim(); saveCfg(); toast('API key saved on this device'); };
 $('#model').onchange = e => { cfg.model = e.target.value; saveCfg(); };
+document.querySelectorAll('#aiSeg button').forEach(b => b.onclick = () => { cfg.aiProvider = b.dataset.p; saveCfg(); renderSettings(); });
+$('#gemKey').onchange = e => { cfg.gemKey = e.target.value.trim(); cfg.gemModel = ''; saveCfg(); toast('Gemini key saved on this device'); loadGemModels(); };
+$('#gemModel').onchange = e => { cfg.gemModel = e.target.value; saveCfg(); };
+// Fill the model list from what this key can actually use; keep the saved choice if it's still offered.
+async function loadGemModels() {
+  const sel = $('#gemModel'), info = $('#gemModelInfo');
+  if (!cfg.gemKey) return;
+  sel.innerHTML = '<option value="">Loading models…</option>';
+  try {
+    const ms = await geminiModels(cfg.gemKey);
+    if (!ms.length) throw new Error('no text models available for this key');
+    if (!ms.some(m => m.id === cfg.gemModel)) { cfg.gemModel = ms[0].id; saveCfg(); }
+    sel.innerHTML = ms.map(m => `<option value="${esc(m.id)}">${esc(m.label)} · ${esc(m.id)}</option>`).join('');
+    sel.value = cfg.gemModel;
+    info.innerHTML = `✅ Key works · ${ms.length} models. "Flash" models are fast and have the most generous free limits.`;
+  } catch (e) {
+    sel.innerHTML = '<option value="">— couldn\'t load models —</option>';
+    info.innerHTML = `<span class="dn">${esc(e.message)}</span>`;
+  }
+}
 $('#balance').onchange = e => { cfg.balance = e.target.value; saveCfg(); };
 $('#riskPct').onchange = e => { cfg.riskPct = e.target.value; saveCfg(); };
 $('#calib').onclick = async () => {
@@ -489,7 +650,13 @@ $('#exportCsv').onclick = () => {
   const a = document.createElement('a'); a.href = URL.createObjectURL(new Blob([rows.map(r => r.join(',')).join('\n')], { type: 'text/csv' }));
   a.download = 'kronos-au-signals.csv'; a.click();
 };
-document.addEventListener('click', e => { const el = e.target.closest('[data-copy]'); if (el) copy(el.dataset.copy); });
+document.addEventListener('click', e => {
+  const el = e.target.closest('[data-copy]'); if (el) return copy(el.dataset.copy);
+  const act = e.target.closest('[data-act]'); if (!act) return;
+  const s = history.find(x => x.id === act.dataset.id); if (!s) return;
+  if (act.dataset.act === 'exec' && canClick(s)) { act.disabled = true; execute(s, 'click'); }
+  if (act.dataset.act === 'close') closeOnMt5(s);
+});
 
 // ---------- boot ----------
 (async () => {
@@ -501,6 +668,7 @@ document.addEventListener('click', e => { const el = e.target.closest('[data-cop
   await refreshMarket();
   setInterval(refreshMarket, 60_000);
   setInterval(refreshPrice, cfg.source === 'mt5' ? 2_000 : 5_000);
+  setInterval(refreshTrade, 5_000); refreshTrade();
 })();
 document.addEventListener('visibilitychange', () => { if (!document.hidden && mkt) refreshMarket(); });
 if ('serviceWorker' in navigator && location.protocol === 'https:') navigator.serviceWorker.register('sw.js').catch(() => {});

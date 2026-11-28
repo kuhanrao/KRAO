@@ -1,0 +1,10 @@
+# secrets & local state written by the bridge — never commit
+bridge/.trade_token
+bridge/.kronos_trades.json
+bridge/.kronos_trades.json.tmp
+bridge/.server_tz
+# python / local tooling
+__pycache__/
+*.pyc
+.claude/
+node_modules/
