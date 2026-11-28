@@ -62,6 +62,26 @@ function tfScore(d, i) {
   return { score: raw, px, e20, e50, e200, rsi: r, adx: a, hist: h, haBull: bull(i), haBullPrev: bull(i - 1), atr: d.atr[i], parts: parts[0] };
 }
 
+// SnR zones as they were known at time t (only confirmed swings from closed bars → no look-ahead)
+export function zonesAt(P, i15, i1, i4) {
+  const m = P.m15.c.slice(0, i15 + 1), h1 = P.h1.c.slice(0, i1 + 1), h4 = P.h4.c.slice(0, i4 + 1);
+  const width = 0.6 * P.h1.atr[i1];
+  const piv = I.dailyPivots(h1);
+  const extra = piv ? [{ p: piv.PDH, t: h1.at(-1).t, w: 2, kind: 'H', tf: 'D' }, { p: piv.PDL, t: h1.at(-1).t, w: 2, kind: 'L', tf: 'D' }] : [];
+  const zones = I.snrZones([
+    { bars: m, n: 3, weight: 1, lookback: 300, tf: '15m' },
+    { bars: h1, n: 3, weight: 2, lookback: 400, tf: '1H' },
+    { bars: h4, n: 2, weight: 3, lookback: 250, tf: '4H' },
+  ], width, extra);
+  // keep the zones that matter now: the 6 nearest above price, the 6 nearest below, and any price is inside
+  const px = m.at(-1).c;
+  const above = zones.filter(z => z.lo > px).sort((a, b) => a.lo - b.lo).slice(0, 5);
+  const below = zones.filter(z => z.hi < px).sort((a, b) => b.hi - a.hi).slice(0, 5);
+  const inside = zones.filter(z => z.lo <= px && z.hi >= px);
+  return [...above, ...inside, ...below].sort((a, b) => b.mid - a.mid);
+}
+const zr = z => `${z.lo.toFixed(1)}–${z.hi.toFixed(1)}`;
+
 export function session(t) {
   const h = new Date(t).getUTCHours();
   if (h >= 12 && h < 16) return { name: 'London / NY overlap', q: 1 };
@@ -86,54 +106,97 @@ export function evaluate(P, i15, opts = DEFAULTS, fund = {}) {
     fundAdj += clamp(fund.eurChg / 0.3) * 6;
   }
   if (fund.ai && typeof fund.ai.bias === 'number' && Date.now() - fund.ai.at < 6 * 36e5) fundAdj += clamp(fund.ai.bias) * 15;
-  const total = clamp(tech + fundAdj, -100, 100);
+  const dir0 = tech + fundAdj > 0 ? 1 : -1;
+
+  // ---- Support & Resistance ----
+  const atr = s15.atr, px = s15.px;
+  const zones = zonesAt(P, i15, i1, i4);
+  const ahead = zones.filter(z => dir0 > 0 ? z.lo > px : z.hi < px).sort((a, b) => dir0 > 0 ? a.lo - b.lo : b.hi - a.hi);
+  const behind = zones.filter(z => dir0 > 0 ? z.hi <= px : z.lo >= px).sort((a, b) => dir0 > 0 ? b.hi - a.hi : a.lo - b.lo);
+  const opp = ahead[0] || null;
+  const room = opp ? Math.max(0, dir0 > 0 ? opp.lo - px : px - opp.hi) : Infinity;
+  const near = behind[0] || null;
+  const recent = m.c.slice(i15 - 3, i15 + 1);
+  const bounce = near && (dir0 > 0 ? Math.min(...recent.map(b => b.l)) <= near.hi + 0.2 * atr : Math.max(...recent.map(b => b.h)) >= near.lo - 0.2 * atr);
+  const prevClose = m.c[i15 - 4].c;
+  const breakout = near && !bounce && (dir0 > 0 ? prevClose < near.lo && px > near.hi : prevClose > near.hi && px < near.lo);
+  let snrAdj = 0;
+  if (bounce) snrAdj += dir0 * Math.min(10, 4 + near.strength);
+  if (breakout) snrAdj += dir0 * 6;
+  const wall = ahead.find(z => z.strength >= 5); // a strong zone in the way
+  const wallRoom = wall ? (dir0 > 0 ? wall.lo - px : px - wall.hi) : Infinity;
+  if (wall && wallRoom < 0.75 * atr) snrAdj -= dir0 * 8;
+
+  const total = clamp(tech + fundAdj + snrAdj, -100, 100);
   const dir = total > 0 ? 'BUY' : 'SELL', sgn = total > 0 ? 1 : -1;
 
   // 15m trigger: fresh HA flip in direction OR MACD histogram crossing zero in direction
   const haFlip = sgn > 0 ? (s15.haBull && !s15.haBullPrev) : (!s15.haBull && s15.haBullPrev);
   const macdCross = Math.sign(m.macd.hist[i15]) === sgn && Math.sign(m.macd.hist[i15 - 1]) !== sgn;
-  const atr = s15.atr, px = s15.px;
+  const snrBlock = sgn === dir0 && wall && wallRoom < 0.75 * atr;
   const stretched = Math.abs(px - s15.e20) > 1.6 * atr;
   const exhausted = sgn > 0 ? s15.rsi > 74 : s15.rsi < 26;
   const sess = session(t);
   const aligned = Math.sign(s4.score) === sgn && Math.sign(s1.score) === sgn;
 
   const ok = Math.abs(total) >= opts.minScore && (haFlip || macdCross) && aligned && !stretched && !exhausted
-    && !(opts.avoidRollover && sess.q < 0.6);
+    && !snrBlock && sgn === dir0 && !(opts.avoidRollover && sess.q < 0.6);
 
   // Reasons (human readable)
   if (aligned) reasons.push(`4H + 1H trend ${dir === 'BUY' ? 'bullish' : 'bearish'}`);
   if (haFlip) reasons.push(`HA ${dir === 'BUY' ? 'Bull' : 'Bear'} candle flip (15m)`);
   if (macdCross) reasons.push(`MACD momentum ${dir}`);
   reasons.push(`RSI15 ${s15.rsi.toFixed(0)} · ADX1H ${s1.adx.toFixed(0)}`);
+  if (bounce) reasons.push(`${dir === 'BUY' ? 'Bounce off support' : 'Rejected at resistance'} ${zr(near)} (★${near.strength})`);
+  if (breakout) reasons.push(`${dir === 'BUY' ? 'Breakout above' : 'Breakdown below'} ${zr(near)}`);
+  if (opp) reasons.push(`Next ${dir === 'BUY' ? 'resistance' : 'support'} ${zr(opp)} · ${Math.round(room / PIP)} pip room`);
   if (fundAdj) reasons.push(`Fundamental tilt ${fundAdj > 0 ? '+' : ''}${fundAdj.toFixed(0)}`);
   reasons.push(`Session: ${sess.name}`);
 
   return {
-    t, i15, dir, ok, total, tech, fundAdj, atr, px, s15, s1, s4, sess, reasons,
+    t, i15, dir, ok, total, tech, fundAdj, snrAdj, zones, snr: { opp, room, near, bounce, breakout }, atr, px, s15, s1, s4, sess, reasons,
     blockers: [!aligned && 'HTF not aligned', !(haFlip || macdCross) && 'No 15m trigger yet', stretched && 'Price stretched from EMA20',
       exhausted && 'RSI exhausted', Math.abs(total) < opts.minScore && `Confluence ${Math.abs(total).toFixed(0)} < ${opts.minScore}`,
-      opts.avoidRollover && sess.q < 0.6 && 'Rollover / thin liquidity'].filter(Boolean),
+      opts.avoidRollover && sess.q < 0.6 && 'Rollover / thin liquidity',
+      snrBlock && `${dir0 > 0 ? 'Resistance' : 'Support'} ${zr(wall)} too close (${Math.round(wallRoom / PIP)} pip)`].filter(Boolean),
   };
 }
 
 export function buildSignal(P, ev, opts = DEFAULTS, entryPx = ev.px) {
-  const m = P.m15.c, sgn = ev.dir === 'BUY' ? 1 : -1, atr = ev.atr;
+  const m = P.m15.c, sgn = ev.dir === 'BUY' ? 1 : -1, atr = ev.atr, zones = ev.zones || [];
   const { highs, lows } = I.swings(m.slice(Math.max(0, ev.i15 - 40), ev.i15 + 1), 2);
-  let slStruct = sgn > 0 ? (lows.length ? last(lows).p : entryPx - 1.5 * atr) - ev.atr * opts.slBufAtr
-                         : (highs.length ? last(highs).p : entryPx + 1.5 * atr) + ev.atr * opts.slBufAtr;
+  // Stop: behind the nearest protective SnR zone if one sits within range, else behind the last 15m swing
+  const prot = zones.filter(z => sgn > 0 ? z.hi < entryPx && z.lo > entryPx - opts.slMaxAtr * atr : z.lo > entryPx && z.hi < entryPx + opts.slMaxAtr * atr)
+    .sort((a, b) => sgn > 0 ? b.hi - a.hi : a.lo - b.lo)[0];
+  let slWhy = 'swing';
+  let slStruct;
+  if (prot) { slStruct = sgn > 0 ? prot.lo - atr * opts.slBufAtr : prot.hi + atr * opts.slBufAtr; slWhy = `beyond ${sgn > 0 ? 'support' : 'resistance'} ${zr(prot)}`; }
+  else slStruct = sgn > 0 ? (lows.length ? last(lows).p : entryPx - 1.5 * atr) - atr * opts.slBufAtr
+                          : (highs.length ? last(highs).p : entryPx + 1.5 * atr) + atr * opts.slBufAtr;
   let risk = Math.abs(entryPx - slStruct);
   risk = Math.max(opts.slMinAtr * atr, Math.min(opts.slMaxAtr * atr, risk));
   if (sgn > 0 ? slStruct >= entryPx : slStruct <= entryPx) risk = 1.5 * atr;
   const sl = entryPx - sgn * risk;
-  const tp = opts.rr.map(r => entryPx + sgn * r * risk);
+  // Targets: snap to the front edge of opposing SnR zones when they fall in a sensible R window
+  const targets = zones.filter(z => sgn > 0 ? z.lo > entryPx : z.hi < entryPx)
+    .map(z => ({ d: (sgn > 0 ? z.lo - entryPx : entryPx - z.hi) - 0.1 * atr, z })).sort((a, b) => a.d - b.d);
+  const R = risk, win = [[0.8 * R, 1.6 * R], [0.6 * R, 3 * R], [0.8 * R, 5 * R]];
+  const tpD = [], tpWhy = [];
+  for (let k = 0; k < 3; k++) {
+    const prev = k ? tpD[k - 1] : 0;
+    const lo = k ? prev + win[k][0] : win[0][0], hi = win[k][1];
+    const hit = targets.find(t => t.d >= lo && t.d <= hi);
+    if (hit) { tpD.push(hit.d); tpWhy.push(`${sgn > 0 ? 'R' : 'S'} ${zr(hit.z)}`); }
+    else { tpD.push(Math.max(opts.rr[k] * R, prev + (k === 1 ? 0.8 : 1) * R)); tpWhy.push(`${opts.rr[k]}R`); }
+  }
+  const tp = tpD.map(d => entryPx + sgn * d);
   // Optional better entry: pullback to 15m EMA20 if it is on the favourable side & within 1 ATR
   const e20 = ev.s15.e20;
   const limit = (sgn > 0 ? e20 < entryPx : e20 > entryPx) && Math.abs(entryPx - e20) < atr ? e20 : null;
   const conf = Math.round(Math.min(97, 50 + Math.abs(ev.total) * 0.45 * ev.sess.q));
   const hiLo = sgn > 0 ? Math.max(...m.slice(ev.i15 - 20, ev.i15 + 1).map(b => b.h)) : Math.min(...m.slice(ev.i15 - 20, ev.i15 + 1).map(b => b.l));
   return {
-    id: `${ev.t}-${ev.dir}`, sent: ev.t, dir: ev.dir, entry: entryPx, sl, sl0: sl, tp, limit, risk, conf,
+    id: `${ev.t}-${ev.dir}`, sent: ev.t, dir: ev.dir, entry: entryPx, sl, sl0: sl, tp, tpWhy, slWhy, limit, risk, conf,
     score: Math.round(ev.total), reasons: [...ev.reasons, `${sgn > 0 ? 'Recent high' : 'Recent low'} ${hiLo.toFixed(2)}`],
     status: 'RUNNING', hit: 0, be: false, pips: 0, closedAt: null, result: null, demo: !!P.demo,
   };

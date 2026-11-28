@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
-<meta name="theme-color" content="#070b16">
+<meta name="theme-color" content="#09080a">
 <meta name="apple-mobile-web-app-capable" content="yes">
 <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
 <title>KRONOS·AU — XAUUSD AI</title>
@@ -11,95 +11,110 @@
 <link rel="icon" href="icons/icon.svg">
 <link rel="apple-touch-icon" href="icons/icon.svg">
 <link rel="preconnect" href="https://fonts.googleapis.com">
-<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;600;700;800&family=JetBrains+Mono:wght@600;700;800&display=swap" rel="stylesheet">
+<link href="https://fonts.googleapis.com/css2?family=Orbitron:wght@600;700;800&family=Space+Grotesk:wght@400;500;600;700&display=swap" rel="stylesheet">
 <link rel="stylesheet" href="css/style.css">
+<script src="https://cdn.jsdelivr.net/npm/lightweight-charts@5.2.1/dist/lightweight-charts.standalone.production.js" defer></script>
 </head>
 <body>
 <div class="wrap">
-  <header class="brand">
-    <div class="logo">
-      <img src="icons/icon.svg" alt="" width="38" height="38">
-      <div><b>KRONOS<i>·AU</i></b><small>by Kuhan Rao · Gold AI</small></div>
+  <header class="top">
+    <div class="brand"><img src="icons/icon.svg" alt="">
+      <div><b>KRONOS<i>·AU</i></b><small>by Kuhan Rao</small></div></div>
+    <div class="hdr-r">
+      <div class="dial" title="Next 15m candle"><svg viewBox="0 0 40 40"><circle cx="20" cy="20" r="17" fill="none" stroke="#2a241c" stroke-width="3"/><circle id="dialArc" cx="20" cy="20" r="17" fill="none" stroke="#e9b949" stroke-width="3" stroke-linecap="round" stroke-dasharray="0 107"/></svg><span id="dialTxt">--</span></div>
+      <button class="icon-btn" id="gear" aria-label="Settings"><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="3"/><path d="M12 2v3M12 19v3M2 12h3M19 12h3M4.9 4.9l2.1 2.1M17 17l2.1 2.1M4.9 19.1 7 17M17 7l2.1-2.1"/></svg></button>
     </div>
-    <div class="pill" id="statusPill"><span class="dot"></span><span id="statusTxt">Connecting…</span></div>
   </header>
 
-  <section class="card ticker">
-    <div style="display:flex;gap:12px;align-items:center">
-      <div style="font-size:30px">🥇</div>
-      <div><div class="sym">XAUUSD</div><div class="label" id="feedLbl">PAXG FEED</div></div>
-    </div>
-    <div><div class="px num" id="px">—</div><div class="live" id="liveLbl"><span class="dot"></span>LIVE</div></div>
+  <section class="card gold hero-px">
+    <div><div class="label">XAUUSD · Spot Gold</div><div class="px" id="px">—</div></div>
+    <div style="text-align:right"><span class="chip" id="srcChip"><span class="dot"></span><span id="srcTxt">Connecting</span></span>
+      <div class="num" id="chg" style="margin-top:8px;font-size:14px">—</div></div>
+    <svg class="spark" id="spark" preserveAspectRatio="none"></svg>
   </section>
 
-  <!-- SIGNAL -->
-  <main id="v-signal" class="view on">
-    <div class="row"><span class="ai-chip">K-ENGINE · AI</span><span class="pill" id="scanPill"><span class="dot"></span><span id="scanTxt">Scanning</span></span></div>
-    <div id="signalSlot"></div>
-    <div class="card"><h3 class="sec">Price · 15m</h3><div id="priceChart"></div></div>
-    <div id="lastClosed"></div>
+  <main id="v-signal" class="view on"><div id="signalSlot"></div><div id="recentSlot"></div></main>
+
+  <main id="v-chart" class="view">
+    <h1 class="page">LIVE CHART</h1><p class="sub">Candles with KRONOS SnR zones &amp; the active signal — or the full TradingView chart.</p>
+    <div class="seg" id="chartMode"><button data-m="k" class="on">KRONOS chart</button><button data-m="tv">TradingView</button></div>
+    <div id="kWrap">
+      <div class="seg" id="tfSeg"><button data-tf="m15" class="on">15m</button><button data-tf="h1">1H</button><button data-tf="h4">4H</button></div>
+      <div id="kchart"></div>
+      <div class="legend"><span><i style="background:#ff6a4d55;border:1px solid #ff6a4d"></i>Resistance</span><span><i style="background:#2fd8c055;border:1px solid #2fd8c0"></i>Support</span><span><i style="background:#e9b949"></i>Entry</span><span><i style="background:#2fd8c0"></i>TP</span><span><i style="background:#ff6a4d"></i>SL</span></div>
+    </div>
+    <div id="tvWrap" style="display:none"><div id="tvchart"></div><p class="dim" style="font-size:12.5px;margin-top:8px">TradingView chart (<span id="tvSym"></span>) — change the symbol in Settings. It's view-only: TradingView doesn't let apps read data out of it, so the engine reads candles from MT5 or the PAXG feed.</p></div>
   </main>
 
-  <!-- STATS -->
-  <main id="v-stats" class="view">
-    <h1 class="page">Stat</h1><p class="muted" style="margin-bottom:16px">Signal performance — tracked live on this device</p>
-    <div id="statsSlot"></div>
-    <h3 class="sec" style="margin-top:22px">Backtest</h3>
-    <p class="muted" style="margin-bottom:12px;font-size:13.5px">Replays the exact same engine over the loaded 15m history (≈10 days), bar by bar, with no look-ahead. Fills at next bar open; ⅓ of the position closed at each TP; stop to break-even after TP1.</p>
-    <div id="btSlot"><button class="btn primary block" id="btRun">Run backtest</button></div>
-  </main>
-
-  <!-- ANALYSIS -->
-  <main id="v-analysis" class="view">
-    <h1 class="page">Analysis</h1><p class="muted" style="margin-bottom:16px">Multi-timeframe technical read + fundamental tilt</p>
+  <main id="v-levels" class="view">
+    <h1 class="page">LEVELS &amp; ANALYSIS</h1><p class="sub">Support/Resistance zones, timeframes and the fundamental tilt</p>
     <div id="anaSlot"></div>
   </main>
 
-  <!-- AI -->
+  <main id="v-stats" class="view">
+    <h1 class="page">PERFORMANCE</h1><p class="sub">Signals tracked live on this device</p>
+    <div id="statsSlot"></div>
+    <h3 class="sec" style="margin-top:22px">Backtest</h3>
+    <p class="muted" style="margin-bottom:12px;font-size:13.5px">Replays the same engine (including SnR) over the loaded 15m history (about 20 days), bar by bar, with no look-ahead. Fills at the next bar's open; ⅓ of the position is closed at each TP; the stop moves to break-even after TP1.</p>
+    <div id="btSlot"><button class="btn primary block" id="btRun">Run backtest</button></div>
+  </main>
+
   <main id="v-ai" class="view">
-    <h1 class="page">AI Analyst</h1><p class="muted" style="margin-bottom:16px">Claude researches live news, the dollar, yields &amp; the economic calendar, then combines it with the engine's technicals.</p>
+    <h1 class="page">AI ANALYST</h1><p class="sub">Claude researches live news, the dollar, yields &amp; the calendar, then combines them with the engine's technicals and SnR.</p>
     <button class="btn primary block" id="aiRun">Run AI analysis</button>
     <div id="aiSlot" style="margin-top:14px"></div>
   </main>
 
-  <!-- SETTINGS -->
   <main id="v-settings" class="view">
-    <h1 class="page">Settings</h1><p class="muted" style="margin-bottom:16px">Tune KRONOS·AU to your broker &amp; risk</p>
-    <div class="card">
-      <div class="field"><label>Calibrate to your MT5 broker price</label>
-        <div style="display:flex;gap:8px"><input id="brokerPx" type="number" step="0.01" inputmode="decimal" placeholder="Your broker's XAUUSD bid now"><button class="btn" id="calib">Set</button></div>
-        <small id="offsetInfo"></small></div>
-      <div class="field"><label>Signal strictness · min confluence <span id="minScoreV" class="num"></span></label>
-        <input id="minScore" type="range" min="30" max="80" step="1" style="padding:0">
-        <small>Higher = fewer but stronger signals.</small></div>
-      <div class="field"><label>Account risk per trade (lot-size calculator)</label>
-        <div class="grid2"><input id="balance" type="number" inputmode="decimal" placeholder="Balance $"><input id="riskPct" type="number" step="0.1" inputmode="decimal" placeholder="Risk %"></div>
-        <small>1.0 lot XAUUSD = 100 oz ⇒ $10 per pip.</small></div>
-      <div class="toggle"><span>Skip rollover / thin-liquidity hours</span><input type="checkbox" id="avoidRoll"></div>
-      <div class="toggle"><span>Notify me on new signals</span><input type="checkbox" id="notify"></div>
+    <h1 class="page">SETTINGS</h1><p class="sub">Data source, broker, risk &amp; AI</p>
+    <div class="card gold">
+      <h3 class="sec">Live data source</h3>
+      <div class="seg" id="srcSeg"><button data-s="paxg">PAXG feed (no setup)</button><button data-s="mt5">MT5 broker (bridge)</button></div>
+      <div id="paxgBox">
+        <div class="field"><label>Align to your broker's price</label>
+          <div style="display:flex;gap:8px"><input id="brokerPx" type="number" step="0.01" inputmode="decimal" placeholder="Your MT5 XAUUSD bid now"><button class="btn" id="calib">Set</button></div>
+          <small id="offsetInfo"></small></div>
+      </div>
+      <div id="mt5Box">
+        <div class="field"><label>Bridge address</label><input id="bridgeUrl" placeholder="blank = this server (e.g. http://192.168.1.20:8787)">
+          <small>Run <code>python bridge/mt5_bridge.py</code> on the PC with MT5, then open this app from that address. See README.</small></div>
+        <button class="btn block" id="testBridge">Test MT5 connection</button><div id="bridgeMsg" style="margin-top:10px"></div>
+      </div>
+      <div class="field" style="margin-top:6px"><label>TradingView symbol</label><input id="tvSymbol" placeholder="OANDA:XAUUSD"><small>e.g. OANDA:XAUUSD, FX:XAUUSD, PEPPERSTONE:XAUUSD, ICMARKETS:XAUUSD</small></div>
     </div>
     <div class="card">
-      <div class="field"><label>Anthropic API key (for AI Analyst)</label><input id="apiKey" type="password" placeholder="sk-ant-…" autocomplete="off">
-        <small>Stored only in this browser and sent only to api.anthropic.com. Use a key with a spending limit.</small></div>
-      <div class="field"><label>AI model</label><select id="model">
+      <h3 class="sec">Signals &amp; risk</h3>
+      <div class="field"><label>Strictness · min confluence <span id="minScoreV" class="num au"></span></label>
+        <input id="minScore" type="range" min="30" max="80" step="1"><small>Higher means fewer but stronger signals.</small></div>
+      <div class="field"><label>Lot-size calculator</label>
+        <div style="display:grid;grid-template-columns:1fr 1fr;gap:10px"><input id="balance" type="number" inputmode="decimal" placeholder="Balance $"><input id="riskPct" type="number" step="0.1" inputmode="decimal" placeholder="Risk %"></div>
+        <small>1.00 lot XAUUSD = 100 oz = $10 per pip.</small></div>
+      <div class="toggle"><span>Skip rollover / thin-liquidity hours</span><input type="checkbox" id="avoidRoll"></div>
+      <div class="toggle"><span>Alert me on new signals &amp; TP hits</span><input type="checkbox" id="notify"></div>
+    </div>
+    <div class="card">
+      <h3 class="sec">AI analyst</h3>
+      <div class="field"><label>Anthropic API key</label><input id="apiKey" type="password" placeholder="sk-ant-…" autocomplete="off">
+        <small>Stored only in this browser and sent only to api.anthropic.com. Set a spending limit on the key.</small></div>
+      <div class="field"><label>Model</label><select id="model">
         <option value="claude-opus-5-5">Claude Opus 5.5 (best)</option>
         <option value="claude-sonnet-5-5">Claude Sonnet 5.5 (faster)</option>
         <option value="claude-haiku-5-5">Claude Haiku 5.5 (cheapest)</option></select></div>
     </div>
     <div class="card">
       <button class="btn block" id="exportCsv">Export signal history (CSV)</button>
-      <button class="btn block" id="resetHist" style="margin-top:10px;color:var(--red)">Clear signal history</button>
+      <button class="btn block" id="resetHist" style="margin-top:10px;color:var(--sell)">Clear signal history</button>
     </div>
-    <div class="warnbox">⚠️ KRONOS·AU is a decision-support tool, not financial advice. No system produces “perfect” entries — gold can gap on news and every signal can lose. Backtest results do not guarantee future results. Always use a stop loss and risk only what you can afford to lose.</div>
+    <div class="warnbox">⚠️ KRONOS·AU helps you make decisions; it is not financial advice. No system gives “perfect” entries: gold can gap on news and any signal can lose. Backtests don't guarantee future results. Always use a stop loss and only risk what you can afford to lose.</div>
   </main>
 </div>
 
 <nav class="tabs">
-  <button data-v="signal" class="on"><svg viewBox="0 0 24 24"><path d="M2 12h4l3-7 4 14 3-7h6"/></svg>Signal</button>
-  <button data-v="stats"><svg viewBox="0 0 24 24"><rect x="3" y="10" width="4" height="10" rx="1"/><rect x="10" y="5" width="4" height="15" rx="1"/><rect x="17" y="13" width="4" height="7" rx="1"/></svg>Stat</button>
-  <button data-v="analysis"><svg viewBox="0 0 24 24"><path d="M4 20V10M9 20V4M14 20v-8M19 20V7"/></svg>Analysis</button>
+  <button data-v="signal" class="on"><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></svg>Signal</button>
+  <button data-v="chart"><svg viewBox="0 0 24 24"><path d="M6 4v16M6 8h-2v6h2M12 6v14M12 9h-2v5h2M18 3v15M18 6h-2v7h2"/></svg>Chart</button>
+  <button data-v="levels"><svg viewBox="0 0 24 24"><path d="M3 7h18M3 12h18M3 17h18" stroke-dasharray="3 2"/></svg>Levels</button>
+  <button data-v="stats"><svg viewBox="0 0 24 24"><path d="M4 20V10M10 20V4M16 20v-7M22 20H2"/></svg>Stats</button>
   <button data-v="ai"><svg viewBox="0 0 24 24"><path d="M12 3l2.2 5.6L20 11l-5.8 2.4L12 19l-2.2-5.6L4 11l5.8-2.4z"/></svg>AI</button>
-  <button data-v="settings"><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="3"/><path d="M12 2v3M12 19v3M2 12h3M19 12h3M4.9 4.9l2.1 2.1M17 17l2.1 2.1M4.9 19.1 7 17M17 7l2.1-2.1"/></svg>More</button>
 </nav>
 <div class="tip" id="tip"></div>
 <div class="toast" id="toast"></div>

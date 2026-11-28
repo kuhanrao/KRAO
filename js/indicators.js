@@ -101,3 +101,43 @@ export function dailyPivots(c) {
   const P = (H + L + C) / 3;
   return { P, R1: 2 * P - L, S1: 2 * P - H, R2: P + (H - L), S2: P - (H - L), PDH: H, PDL: L };
 }
+
+// Support & Resistance zones: cluster confirmed swing points from several timeframes.
+// sources: [{ bars, n, weight, lookback }]; width: max zone thickness in price.
+// Each zone: { lo, hi, mid, strength, touches, tfs, last, flips }
+export function snrZones(sources, width, extra = []) {
+  const pts = [...extra];
+  for (const { bars, n, weight, lookback, tf } of sources) {
+    const seg = bars.slice(-lookback);
+    const { highs, lows } = swings(seg, n);
+    highs.forEach(h => pts.push({ p: h.p, t: h.t, w: weight, kind: 'H', tf }));
+    lows.forEach(l => pts.push({ p: l.p, t: l.t, w: weight, kind: 'L', tf }));
+  }
+  pts.sort((a, b) => a.p - b.p);
+  const zones = [];
+  for (const pt of pts) {
+    const z = zones[zones.length - 1];
+    if (z && pt.p - z.lo <= width) {
+      z.hi = Math.max(z.hi, pt.p); z.pts.push(pt);
+    } else zones.push({ lo: pt.p, hi: pt.p, pts: [pt] });
+  }
+  const newest = Math.max(...pts.map(p => p.t || 0));
+  return zones.map(z => {
+    const kinds = new Set(z.pts.map(p => p.kind));
+    const recency = z.pts.reduce((a, p) => a + (p.t && newest - p.t < 3 * 864e5 ? 0.5 : 0), 0);
+    const strength = z.pts.reduce((a, p) => a + p.w, 0) + recency + (kinds.size > 1 ? 1.5 : 0);
+    const pad = Math.max(0, width * 0.25 - (z.hi - z.lo) / 2);
+    return {
+      lo: z.lo - pad, hi: z.hi + pad, mid: (z.lo + z.hi) / 2, strength: +strength.toFixed(1), touches: z.pts.length,
+      tfs: [...new Set(z.pts.map(p => p.tf).filter(Boolean))], last: Math.max(...z.pts.map(p => p.t || 0)), flips: kinds.size > 1,
+    };
+  }).filter(z => z.strength >= 4)
+    .reduce((out, z) => { // merge neighbours separated by less than half a zone width
+      const prev = out[out.length - 1];
+      if (prev && z.lo - prev.hi < width * 0.5) {
+        out[out.length - 1] = { ...prev, hi: Math.max(prev.hi, z.hi), mid: (prev.lo + Math.max(prev.hi, z.hi)) / 2, strength: +(prev.strength + z.strength).toFixed(1),
+          touches: prev.touches + z.touches, tfs: [...new Set([...prev.tfs, ...z.tfs])], last: Math.max(prev.last, z.last), flips: prev.flips || z.flips };
+      } else out.push(z);
+      return out;
+    }, []);
+}
